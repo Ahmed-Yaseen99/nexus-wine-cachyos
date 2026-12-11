@@ -24,6 +24,10 @@
 
 #include <assert.h>
 #include <pthread.h>
+#ifdef __linux__
+#include <dirent.h>
+#include <stdio.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -1155,8 +1159,97 @@ struct vk_physdev_info
 {
     VkPhysicalDeviceProperties2 properties2;
     VkPhysicalDeviceIDProperties id;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus_info;
     VkPhysicalDeviceMemoryProperties mem_properties;
+    ULONGLONG device_local_memory;
+    BOOL has_connected_display;
+    BOOL is_boot_vga;
 };
+
+#ifdef __linux__
+static BOOL pci_device_is_boot_vga( const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci )
+{
+    char path[96], buf[16];
+    FILE *fp;
+    int len;
+
+    len = snprintf( path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/boot_vga",
+                    pci->pciDomain, pci->pciBus, pci->pciDevice, pci->pciFunction );
+    if (len < 0 || (size_t)len >= sizeof(path)) return FALSE;
+    if (!(fp = fopen( path, "r" ))) return FALSE;
+
+    buf[0] = '\0';
+    if (!fgets( buf, sizeof(buf), fp )) buf[0] = '\0';
+    fclose( fp );
+    return buf[0] == '1' && (buf[1] == '\n' || buf[1] == '\0');
+}
+
+static BOOL pci_device_has_connected_display( const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci )
+{
+    char drm_path[96], card_path[512], status_path[1024], buf[32];
+    struct dirent *drm_ent, *conn_ent;
+    BOOL connected = FALSE;
+    DIR *drm_dir, *card_dir;
+    int len;
+
+    len = snprintf( drm_path, sizeof(drm_path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/drm",
+                    pci->pciDomain, pci->pciBus, pci->pciDevice, pci->pciFunction );
+    if (len < 0 || (size_t)len >= sizeof(drm_path)) return FALSE;
+    if (!(drm_dir = opendir( drm_path ))) return FALSE;
+
+    while ((drm_ent = readdir( drm_dir )))
+    {
+        size_t card_len;
+
+        if (strncmp( drm_ent->d_name, "card", 4 ) ||
+            drm_ent->d_name[4] < '0' || drm_ent->d_name[4] > '9')
+            continue;
+
+        len = snprintf( card_path, sizeof(card_path), "%s/%s", drm_path, drm_ent->d_name );
+        if (len < 0 || (size_t)len >= sizeof(card_path)) continue;
+        if (!(card_dir = opendir( card_path ))) continue;
+
+        card_len = strlen( drm_ent->d_name );
+        while ((conn_ent = readdir( card_dir )))
+        {
+            FILE *fp;
+
+            if (strncmp( conn_ent->d_name, drm_ent->d_name, card_len ) ||
+                conn_ent->d_name[card_len] != '-')
+                continue;
+
+            len = snprintf( status_path, sizeof(status_path), "%s/%s/status", card_path, conn_ent->d_name );
+            if (len < 0 || (size_t)len >= sizeof(status_path)) continue;
+            if (!(fp = fopen( status_path, "r" ))) continue;
+
+            buf[0] = '\0';
+            if (!fgets( buf, sizeof(buf), fp )) buf[0] = '\0';
+            fclose( fp );
+
+            if (!strncmp( buf, "connected", 9 ) && (buf[9] == '\n' || buf[9] == '\0'))
+            {
+                connected = TRUE;
+                break;
+            }
+        }
+        closedir( card_dir );
+        if (connected) break;
+    }
+
+    closedir( drm_dir );
+    return connected;
+}
+#else
+static BOOL pci_device_is_boot_vga( const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci )
+{
+    return FALSE;
+}
+
+static BOOL pci_device_has_connected_display( const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci )
+{
+    return FALSE;
+}
+#endif
 
 static int compare_vulkan_physical_devices( const void *v1, const void *v2 )
 {
@@ -1167,6 +1260,17 @@ static int compare_vulkan_physical_devices( const void *v1, const void *v2 )
     rank1 = device_type_rank[ min( d1->properties2.properties.deviceType, ARRAY_SIZE(device_type_rank) - 1) ];
     rank2 = device_type_rank[ min( d2->properties2.properties.deviceType, ARRAY_SIZE(device_type_rank) - 1) ];
     if (rank1 != rank2) return rank1 - rank2;
+
+    /* Break same-type ties by display attachment before boot VGA, VRAM, and UUID
+     * so find_gpu_info() XWayland fallback does not pick a headless secondary GPU. */
+    if (d1->has_connected_display != d2->has_connected_display)
+        return d1->has_connected_display ? -1 : 1;
+
+    if (d1->is_boot_vga != d2->is_boot_vga)
+        return d1->is_boot_vga ? -1 : 1;
+
+    if (d1->device_local_memory != d2->device_local_memory)
+        return d1->device_local_memory > d2->device_local_memory ? -1 : 1;
 
     return memcmp( &d1->id.deviceUUID, &d2->id.deviceUUID, sizeof(d1->id.deviceUUID) );
 }
@@ -1185,11 +1289,26 @@ BOOL get_vulkan_gpus( struct list *gpus )
         struct vulkan_physical_device *physical_device = instance->physical_devices + i;
 
         devinfo[i].id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        if (physical_device->extensions.has_VK_EXT_pci_bus_info)
+        {
+            devinfo[i].pci_bus_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+            devinfo[i].id.pNext = &devinfo[i].pci_bus_info;
+        }
         devinfo[i].properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         devinfo[i].properties2.pNext = &devinfo[i].id;
 
         instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device, &devinfo[i].properties2 );
         instance->p_vkGetPhysicalDeviceMemoryProperties( physical_device->host.physical_device, &devinfo[i].mem_properties );
+        for (j = 0; j < devinfo[i].mem_properties.memoryHeapCount; j++)
+        {
+            if (devinfo[i].mem_properties.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                devinfo[i].device_local_memory += devinfo[i].mem_properties.memoryHeaps[j].size;
+        }
+        if (physical_device->extensions.has_VK_EXT_pci_bus_info)
+        {
+            devinfo[i].has_connected_display = pci_device_has_connected_display( &devinfo[i].pci_bus_info );
+            devinfo[i].is_boot_vga = pci_device_is_boot_vga( &devinfo[i].pci_bus_info );
+        }
     }
     qsort( devinfo, instance->physical_device_count, sizeof(*devinfo), compare_vulkan_physical_devices );
 
@@ -1205,12 +1324,11 @@ BOOL get_vulkan_gpus( struct list *gpus )
         gpu->name = strdup( devinfo[i].properties2.properties.deviceName );
         gpu->pci_id.vendor = devinfo[i].properties2.properties.vendorID;
         gpu->pci_id.device = devinfo[i].properties2.properties.deviceID;
-
-        for (j = 0; j < devinfo[i].mem_properties.memoryHeapCount; j++)
-        {
-            if (devinfo[i].mem_properties.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-                gpu->memory += devinfo[i].mem_properties.memoryHeaps[j].size;
-        }
+        gpu->memory = devinfo[i].device_local_memory;
+        TRACE( "Found Vulkan GPU %s (%04x:%04x), connected %d, boot_vga %d, vram %llu\n",
+               debugstr_a(gpu->name), gpu->pci_id.vendor, gpu->pci_id.device,
+               devinfo[i].has_connected_display, devinfo[i].is_boot_vga,
+               (unsigned long long)gpu->memory );
 
         list_add_tail( gpus, &gpu->entry );
     }
